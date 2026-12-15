@@ -23,7 +23,9 @@ réentraîner.
 import io
 import json
 import os
+import re
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,6 +41,7 @@ from sklearn.preprocessing import FunctionTransformer, StandardScaler
 
 RACINE = Path(__file__).resolve().parent.parent
 MODELES = Path(os.environ.get("MODELES", RACINE / "modeles"))
+VERROU_MODELES = 0x4F4C495354
 
 # 5 indicateurs : R, F, M, satisfaction, logistique.
 # panier_moyen n'est pas retenu : 97 % des personnes n'ont qu'une commande, il est donc
@@ -173,6 +176,42 @@ def charger_modele(version, dossier=MODELES):
     meta = json.loads((dossier / f"segments_{version}.json").read_text(encoding="utf-8"))
     noms = {int(i): n for i, n in meta["noms"].items()}
     return prep, kmeans, noms, meta
+
+
+def versions_disponibles(dossier=MODELES):
+    versions = []
+    for chemin in Path(dossier).glob("segments_v*.json"):
+        correspondance = re.fullmatch(r"segments_v(\d+)\.json", chemin.name)
+        if correspondance:
+            versions.append(int(correspondance.group(1)))
+    return sorted(versions)
+
+
+def derniere_version(dossier=MODELES):
+    versions = versions_disponibles(dossier)
+    if not versions:
+        raise FileNotFoundError(f"Aucun modèle de clustering trouvé dans {dossier}")
+    return f"v{versions[-1]}"
+
+
+def prochaine_version(dossier=MODELES):
+    versions = versions_disponibles(dossier)
+    return f"v{versions[-1] + 1}" if versions else "v1"
+
+
+@contextmanager
+def verrouiller_modeles(conn):
+    """Sérialise attribution et réentraînement, même entre DAGs différents."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_lock(%s)", (VERROU_MODELES,))
+    conn.commit()
+    try:
+        yield
+    finally:
+        conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_unlock(%s)", (VERROU_MODELES,))
+        conn.commit()
 
 
 # ---------------------------------------------------------------- base de données

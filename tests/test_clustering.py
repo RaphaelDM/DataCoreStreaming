@@ -67,3 +67,16 @@ def test_attribution_reproductible_sans_reentrainer():
     assert len(a) == len(df)
     fusion = a.merge(b, on="customer_unique_id")
     assert (fusion["segment_x"] == fusion["segment_y"]).all()
+
+
+def test_versions_de_modele_suivante_et_active(tmp_path):
+    assert cl.prochaine_version(tmp_path) == "v1"
+    with pytest.raises(FileNotFoundError):
+        cl.derniere_version(tmp_path)
+
+    (tmp_path / "segments_v1.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "segments_v3.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "segments_v-not-a-number.json").write_text("{}", encoding="utf-8")
+
+    assert cl.derniere_version(tmp_path) == "v3"
+    assert cl.prochaine_version(tmp_path) == "v4"

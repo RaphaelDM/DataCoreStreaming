@@ -634,3 +634,15 @@ lister_fichiers ──► traiter_fichier ×N (une tâche par fichier, .expand) 
 - *50 000 fichiers ?* Une tâche par fichier ne passe pas à l'échelle : Airflow limite le nombre de tâches dynamiques (1 024 par défaut) et chaque tâche coûte environ une seconde de démarrage. D'où la limite de 500 fichiers par passage : 50 000 fichiers = 100 passages = environ 3 h 20. Pour ce volume, il faudrait traiter les fichiers **par paquets** (une tâche pour 100 fichiers) ou, mieux, ne plus passer par des fichiers : c'est le rôle de Kafka à la journée 4.
 
 **Attention** : `src/chargement.py` recrée le schéma silver depuis les fichiers parquet de l'historique (`DROP SCHEMA silver CASCADE`). Le relancer **efface les commandes de la boutique** déjà ingérées. Pour les retrouver, il faudrait recopier les fichiers de `donnees/traitees/` dans `entrantes/` (l'idempotence le permet).
+
+### Étape 3 : le DAG des indicateurs et des segments
+
+Code : `dags/olist_indicateurs_segments.py` (orchestration) et `src/indicateurs.py` (agrégation depuis silver). Le DAG s'exécute toutes les deux minutes, comme l'ingestion, mais ne fait rien s'il n'y a pas de nouvelle commande dans silver.
+
+Lorsqu'une nouvelle commande existe, le traitement reconstruit les commandes gold avec les fonctions partagées de `agregations.py`, met à jour `gold.commandes` et `gold.indicateurs_clients` dans une transaction cohérente, ajoute les nouveaux clients à `gold.dim_client`, puis attribue les segments avec le modèle le plus récent. Les indicateurs sont recalculés sur l'ensemble des commandes pour préserver les récences et les agrégats par client. L'attribution de segments est idempotente et conserve l'historique SCD 2.
+
+### Étape 4 : le DAG de réentraînement
+
+Code : `dags/olist_reentrainement.py`. Ce DAG est déclenché manuellement depuis Airflow. Il entraîne le modèle sur les indicateurs à jour, choisit `k` selon la silhouette et publie une nouvelle version (`v2`, `v3`, etc.) sans écraser les artefacts existants. Le modèle fraîchement entraîné est aussi appliqué aux clients et met à jour l'historique des segments.
+
+Les deux DAGs partagent un verrou advisory PostgreSQL afin que l'attribution courante n'ouvre pas un modèle pendant son réentraînement.
