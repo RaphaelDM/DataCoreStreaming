@@ -23,6 +23,22 @@
 
 CREATE SCHEMA IF NOT EXISTS gold;
 
+-- Géolocalisation de repli par code postal pour les nouveaux comptes boutique
+-- qui n'ont pas encore de customer_id dans le référentiel Olist.
+CREATE TABLE IF NOT EXISTS public.geo_code_postal (
+    customer_zip_code_prefix CHAR(5) PRIMARY KEY,
+    latitude NUMERIC(9,6) NOT NULL,
+    longitude NUMERIC(9,6) NOT NULL
+);
+INSERT INTO public.geo_code_postal (customer_zip_code_prefix, latitude, longitude)
+SELECT geolocation_zip_code_prefix,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY geolocation_lat)::numeric(9,6),
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY geolocation_lng)::numeric(9,6)
+FROM silver.geolocalisation
+GROUP BY geolocation_zip_code_prefix
+ON CONFLICT (customer_zip_code_prefix) DO UPDATE
+SET latitude = EXCLUDED.latitude, longitude = EXCLUDED.longitude;
+
 -- ---------------------------------------------------------------------
 -- 1. DDL
 -- ---------------------------------------------------------------------
@@ -56,6 +72,8 @@ CREATE TABLE IF NOT EXISTS gold.dim_client (
 -- une seule ligne courante par personne
 CREATE UNIQUE INDEX IF NOT EXISTS ux_dim_client_courant
     ON gold.dim_client (customer_unique_id) WHERE est_courant;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_dim_client_version
+    ON gold.dim_client (customer_unique_id, date_debut);
 CREATE INDEX IF NOT EXISTS ix_dim_client_uid ON gold.dim_client (customer_unique_id);
 
 CREATE TABLE IF NOT EXISTS gold.dim_produit (
@@ -79,6 +97,14 @@ CREATE TABLE IF NOT EXISTS gold.dim_vendeur (
     etat         CHAR(2)  NOT NULL,
     latitude     NUMERIC(9,6),                 -- médiane du code postal (NULL pour 7 vendeurs)
     longitude    NUMERIC(9,6)
+);
+
+CREATE TABLE IF NOT EXISTS gold.segments_clients (
+    customer_unique_id CHAR(32) PRIMARY KEY,
+    segment_id INTEGER NOT NULL,
+    segment TEXT NOT NULL,
+    version_modele TEXT NOT NULL,
+    date_attribution TIMESTAMPTZ NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS gold.fait_ventes (
@@ -119,20 +145,71 @@ SELECT to_char(d, 'YYYYMMDD')::int,
 FROM generate_series(DATE '2016-09-01', DATE '2018-12-31', INTERVAL '1 day') AS d
 ON CONFLICT (date_key) DO NOTHING;
 
--- dim_client : nouvelles personnes seulement. Les attributs (adresse) viennent de
--- leur commande la plus récente (une personne a un customer_id par commande).
+-- dim_client : SCD type 2. Chaque customer_id Olist représente un instantané
+-- d'adresse d'une personne (customer_unique_id). On construit une version à
+-- chaque changement d'attribut, avec une période [date_debut, date_fin).
+CREATE TEMP TABLE tmp_dim_client_versions ON COMMIT DROP AS
+WITH instantanes AS (
+    SELECT c.customer_unique_id, c.customer_id,
+           c.customer_zip_code_prefix AS code_postal,
+           c.customer_city AS ville, c.customer_state AS etat,
+           pg.latitude, pg.longitude,
+           MIN(o.order_purchase_timestamp) AS date_debut
+    FROM silver.clients c
+    JOIN silver.commandes o ON o.customer_id = c.customer_id
+    LEFT JOIN public.geo_code_postal pg
+      ON pg.customer_zip_code_prefix = c.customer_zip_code_prefix
+    GROUP BY c.customer_unique_id, c.customer_id, c.customer_zip_code_prefix,
+             c.customer_city, c.customer_state, pg.latitude, pg.longitude
+),
+ordonnes AS (
+    SELECT i.*,
+           ROW_NUMBER() OVER (
+               PARTITION BY customer_unique_id
+               ORDER BY date_debut, customer_id
+           ) AS rn,
+           LAG(code_postal) OVER (PARTITION BY customer_unique_id ORDER BY date_debut, customer_id) AS ancien_cp,
+           LAG(ville) OVER (PARTITION BY customer_unique_id ORDER BY date_debut, customer_id) AS ancienne_ville,
+           LAG(etat) OVER (PARTITION BY customer_unique_id ORDER BY date_debut, customer_id) AS ancien_etat,
+           LAG(latitude) OVER (PARTITION BY customer_unique_id ORDER BY date_debut, customer_id) AS ancienne_lat,
+           LAG(longitude) OVER (PARTITION BY customer_unique_id ORDER BY date_debut, customer_id) AS ancienne_lng
+    FROM instantanes i
+),
+changements AS (
+    SELECT customer_unique_id, code_postal, ville, etat, latitude, longitude, date_debut
+    FROM ordonnes
+    WHERE rn = 1
+       OR (code_postal, ville, etat, latitude, longitude)
+          IS DISTINCT FROM
+          (ancien_cp, ancienne_ville, ancien_etat, ancienne_lat, ancienne_lng)
+),
+periodes AS (
+    SELECT c.*,
+           LEAD(date_debut) OVER (PARTITION BY customer_unique_id ORDER BY date_debut) AS date_fin
+    FROM changements c
+)
+SELECT customer_unique_id, code_postal, ville, etat, latitude, longitude,
+       date_debut, date_fin, (date_fin IS NULL) AS est_courant
+FROM periodes;
+
+-- Recalcul idempotent des périodes à partir de Silver ; les clés de substitution
+-- déjà attribuées restent stables. Le dernier instantané est la seule version courante.
+UPDATE gold.dim_client SET est_courant = FALSE WHERE est_courant;
+
 INSERT INTO gold.dim_client
-    (customer_unique_id, code_postal, ville, etat, latitude, longitude, date_debut, est_courant)
-SELECT DISTINCT ON (c.customer_unique_id)
-       c.customer_unique_id, c.customer_zip_code_prefix, c.customer_city, c.customer_state,
-       g.latitude, g.longitude,
-       TIMESTAMPTZ '2000-01-01 00:00:00+00',        -- "depuis toujours" pour la première ligne
-       TRUE
-FROM silver.clients c
-JOIN silver.commandes o      ON o.customer_id = c.customer_id
-LEFT JOIN public.client_geo g ON g.customer_id = c.customer_id
-WHERE NOT EXISTS (SELECT 1 FROM gold.dim_client d WHERE d.customer_unique_id = c.customer_unique_id)
-ORDER BY c.customer_unique_id, o.order_purchase_timestamp DESC;
+    (customer_unique_id, code_postal, ville, etat, latitude, longitude,
+     date_debut, date_fin, est_courant)
+SELECT customer_unique_id, code_postal, ville, etat, latitude, longitude,
+       date_debut, date_fin, est_courant
+FROM tmp_dim_client_versions
+ON CONFLICT (customer_unique_id, date_debut) DO UPDATE
+SET code_postal = EXCLUDED.code_postal,
+    ville = EXCLUDED.ville,
+    etat = EXCLUDED.etat,
+    latitude = EXCLUDED.latitude,
+    longitude = EXCLUDED.longitude,
+    date_fin = EXCLUDED.date_fin,
+    est_courant = EXCLUDED.est_courant;
 
 -- dim_produit
 INSERT INTO gold.dim_produit
@@ -179,7 +256,9 @@ SELECT a.order_id, a.order_item_id,
 FROM silver.articles a
 JOIN silver.commandes o ON o.order_id    = a.order_id
 JOIN silver.clients   c ON c.customer_id = o.customer_id
-JOIN gold.dim_client  dc ON dc.customer_unique_id = c.customer_unique_id AND dc.est_courant
+JOIN gold.dim_client  dc ON dc.customer_unique_id = c.customer_unique_id
+                           AND o.order_purchase_timestamp >= dc.date_debut
+                           AND (dc.date_fin IS NULL OR o.order_purchase_timestamp < dc.date_fin)
 JOIN gold.dim_produit dp ON dp.product_id = a.product_id
 JOIN gold.dim_vendeur dv ON dv.seller_id  = a.seller_id
 JOIN gold.dim_date    dd ON dd.date_key =
