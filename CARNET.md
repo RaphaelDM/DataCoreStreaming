@@ -423,7 +423,14 @@ Décisions :
 
 Schéma dessiné : *à insérer ici (image « Schéma en étoile »)*.
 
-**À mesurer et noter (demi-journée 2)** : `EXPLAIN ANALYZE` du CA par mois et par État sur silver, puis sur l'étoile (les deux requêtes sont en commentaire à la fin de `etoile.sql`). Temps silver : `À REMPLIR` ; temps étoile : `À REMPLIR`.
+**Mesure (demi-journée 2) : CA par mois et par État**, avec `EXPLAIN ANALYZE` (les deux requêtes sont à la fin de `etoile.sql`), 6 exécutions de chaque, cache chaud :
+
+| Requête sur | Min | Médiane | Max |
+|---|---|---|---|
+| tables nettoyées (`silver.articles` ⋈ `commandes` ⋈ `clients`) | 295 ms | **≈ 420 ms** | 483 ms |
+| modèle en étoile (`fait_ventes` ⋈ `dim_date` ⋈ `dim_client`) | 115 ms | **≈ 140 ms** | 236 ms |
+
+L'étoile est **environ 3 fois plus rapide** : la date est déjà découpée (`dim_date.annee_mois`, pas de `to_char` avec fuseau horaire sur chaque ligne), l'État est directement dans `dim_client`, et les jointures se font sur des clés entières indexées plutôt que sur des identifiants texte de 32 caractères. Les deux donnent le même CA (13 591 643,70 R$). Les deux restent sous la seconde : à ce volume, pas besoin de table d'agrégats précalculés.
 
 ## 8. Étape 6 : les indicateurs par client
 
@@ -544,8 +551,86 @@ Les noms sont proposés par `nommer_segments` (trait le plus éloigné de la moy
 - Requêtes PostgreSQL paramétrées. Le secret de session et les identifiants initiaux de l'administrateur viennent de `.env`.
 - Une commande écrit un CSV plat (une ligne par article) dans `donnees/entrantes/`, d'abord temporaire puis renommé atomiquement après création de la ligne d'historique ; en cas d'échec transactionnel, le fichier final est supprimé. Les champs et règles de déduplication du paiement sont décrits dans `docs/format_csv_commande.md`.
 
+### Dashboard administrateur : à quoi sert chaque élément
+
+| Élément | Question métier | Décision qu'il aide à prendre |
+|---|---|---|
+| **20 dernières commandes** (statut, montant) | Le site vend-il en ce moment ? Les commandes avancent-elles normalement ? | Repérer une panne (plus aucune commande), une rafale d'annulations ou une commande bloquée, et réagir (support, vendeur, transporteur) |
+| **Heure de dernière mise à jour des données** | Les chiffres affichés sont-ils frais ? | Savoir si on peut se fier au dashboard ou si la chaîne de données est en retard (Airflow arrêté…) avant de décider quoi que ce soit |
+| **Liste des clients avec leur segment** | Qui sont nos clients, et dans quel groupe ? | Cibler une action marketing par segment : réactiver les endormis, rattraper les insatisfaits, récompenser les fidèles |
+
+À reprendre à la journée 4 : pour chaque élément, le délai de mise à jour d'Airflow (quelques minutes) est-il acceptable, ou faut-il du temps réel ?
+
+### Statut « en cours de traitement »
+
+La boutique n'écrit pas dans les tables d'analyse : à la commande, elle enregistre seulement une ligne dans `boutique.orders` (statut `processing`) et publie le CSV. La page « Mon compte » fait une **jointure à gauche** avec `silver.commandes` sur `order_id` :
+- la commande n'est **pas encore** dans `silver.commandes` → le CSV n'a pas été chargé par Airflow → on affiche le statut de la boutique, `processing`, traduit en **« en cours de traitement »** ;
+- dès qu'Airflow l'a chargée → on affiche le **vrai statut** venant des tables nettoyées (`COALESCE(s.order_status, o.status)`).
+
+Aucune synchronisation à écrire : c'est la présence de la commande dans silver qui fait foi. Les statuts sont traduits en français par le filtre Jinja `statut` (`main.py`).
+
 ### Tests et trafic
 
 - `pytest tests/test_boutique_securite.py` couvre le hachage, la validation d'inscription, la protection CSRF, la séparation admin/client et le CSV.
-- `src/robot_clients.py` s'inscrit, se déconnecte, se reconnecte et commande par HTTP ; il récupère les distributions de villes, catégories et paiements depuis les tables nettoyées. Les anomalies incluent ville inconnue, quantité rejetée et panier abandonné.
+- `src/robot_clients.py` (lancer depuis jupyter avec `--base-url http://boutique:8000`) s'inscrit, se déconnecte, se reconnecte et commande par HTTP ; il récupère les distributions de villes, catégories et paiements depuis les tables nettoyées. Les anomalies incluent ville inconnue, quantité rejetée et panier abandonné.
 - Le dashboard lit `gold.commandes`. `src/chargement.py` met à jour `gold.etat_donnees.updated_at` à la fin du chargement gold ; c'est l'heure affichée par l'administrateur.
+- Premier lancement (3 clients, 10 commandes/min, 1 min, 20 % d'anomalies) : **8 commandes, 1 quantité rejetée, 1 panier abandonné**, 8 CSV dans `donnees/entrantes/`. Il a d'abord révélé deux bugs, corrigés : les e-mails en `@example.test` refusés par la validation (domaine réservé), et un `import os` manquant qui faisait échouer toute commande au moment de publier le CSV.
+
+## 12. Airflow (demi-journée 3)
+
+### Étape 1 : Airflow dans le docker-compose
+
+- **Service `airflow`** : image construite depuis `apache/airflow:3.1.3` (`airflow/Dockerfile`) avec pandas, pyarrow, scikit-learn et joblib. Commande `standalone` (serveur web, scheduler, dag-processor et triggerer dans un seul conteneur). Interface : http://localhost:8081, sans écran de connexion (`simple_auth_manager_all_admins`, acceptable en formation uniquement).
+- **Métadonnées** dans une base `airflow` de notre PostgreSQL (pas SQLite, qui n'accepte qu'une écriture à la fois), avec le `LocalExecutor` (plusieurs tâches en parallèle). La base est créée par un petit service `airflow-init-db` qui tourne une fois et s'arrête : les scripts d'initialisation de l'image postgres ne tournent qu'au tout premier démarrage, alors que notre base existe déjà.
+- **Montages** : `dags/`, `src/` (dans le `PYTHONPATH`, pour importer `nettoyage`, `clustering`… : les règles ne sont pas recopiées dans les DAG), `sql/`, `modeles/`, et `donnees/` en lecture et écriture (Airflow déplacera les CSV traités).
+- **Connexion `olist_postgres`** déclarée par la variable d'environnement `AIRFLOW_CONN_OLIST_POSTGRES` : pas de mot de passe à saisir dans l'interface, la configuration est dans le dépôt.
+
+**Vocabulaire**
+| Mot | Sens |
+|---|---|
+| DAG | un traitement complet : des tâches et l'ordre dans lequel elles s'enchaînent (sans boucle) |
+| tâche | une étape du DAG (ici, une fonction Python décorée par `@task`) |
+| dépendance | « B attend A » ; des tâches sans dépendance entre elles tournent en parallèle |
+| planification (`schedule`) | quand le DAG se lance : à la main, toutes les 2 minutes, ou quand un asset est mis à jour |
+| exécution (DAG run) | un lancement du DAG, avec l'état de chacune de ses tâches |
+| connexion | les informations pour joindre un système externe (ici notre PostgreSQL) |
+| variable | un réglage modifiable sans toucher au code (ex. un seuil d'alerte) |
+| asset | une donnée produite par un DAG, qui peut en déclencher un autre |
+| tâches dynamiques (`expand`) | une même tâche lancée autant de fois qu'il y a d'éléments (ex. une par fichier) |
+
+**Vérification** : le DAG `dags/olist_verification.py` (lancement manuel) contrôle en parallèle la connexion à la base (99 441 commandes, 94 983 segments), l'import de notre code et le chargement du modèle (k = 4) et l'accès à `donnees/entrantes/`, puis écrit un compte rendu. Les 4 tâches passent au vert.
+
+### Étape 2 : le DAG d'ingestion `olist_ingestion_commandes`
+
+Code : `dags/olist_ingestion_commandes.py` (l'orchestration) et `src/ingestion.py` (la logique, testée par `tests/test_ingestion.py`, 11 tests). Toutes les 2 minutes, sans rattrapage (`catchup=False`), une exécution à la fois (`max_active_runs=1`).
+
+```
+lister_fichiers ──► traiter_fichier ×N (une tâche par fichier, .expand) ──► compte_rendu
+```
+
+**Pour chaque fichier** : lecture → vérification des colonnes (et une seule commande par fichier) → découpage du CSV à plat en `clients`, `commandes`, `articles`, `paiements` (client, commande et paiement sont répétés sur chaque ligne d'article : une seule ligne gardée, le paiement n'est **pas** additionné) → **nettoyage avec les fonctions de `nettoyage.py`**, les mêmes que pour l'historique, aucune règle réécrite → contrôle « montant payé = total des articles » (à 0,01 R$ près) → chargement dans silver → rangement du fichier.
+
+| Exigence | Comment |
+|---|---|
+| Atomicité | les 4 tables sont chargées dans **une seule transaction** ; une seule ligne rejetée par le nettoyage rejette tout le fichier |
+| Idempotence | `INSERT … ON CONFLICT DO NOTHING` sur les clés primaires ; un fichier rechargé insère 0 ligne |
+| Fichier valide | `donnees/traitees/AAAA-MM-JJ/` |
+| Fichier invalide | `donnees/rejetees/` + un `.txt` avec la raison (ex. « clients : État inconnu ») |
+| Panne passagère (base injoignable…) | la tâche échoue, le fichier **reste** dans `entrantes/` et repart au passage suivant |
+| Compte rendu | fichiers traités / rejetés / en erreur, lignes chargées, durée : dans les logs et dans `public.journal_ingestion` |
+
+**Statut** : la boutique écrit `processing` ; une fois chargée, la commande passe à `approved` (le paiement est validé à l'achat, `order_approved_at` est renseigné). L'historique du client passe donc de « en cours de traitement » à « approuvée » (`COALESCE(silver.commandes.order_status, boutique.orders.status)`, partie 11).
+
+**Mesures**
+- 30 commandes du robot en attente : 30 fichiers traités en environ 28 s (tâches en parallèle), 77 articles chargés.
+- Relance sur les mêmes 30 fichiers : 30 traités, **0 ligne chargée**, aucun doublon.
+- Test avec anomalies (passage automatique de 11 h 52) : 6 traités (5 commandes du robot + la copie d'un fichier déjà traité, 0 doublon), 2 rejetés avec leur raison (État `XX` ; colonne `payment_value` absente).
+
+**Problème rencontré** : au premier passage, Airflow chargeait bien la commande mais ne pouvait pas retirer le fichier d'`entrantes/` (`PermissionError`) : le dossier avait été créé par la boutique (utilisateur root, droits `rwxr-xr-x`) et Airflow tourne avec l'utilisateur `airflow` (groupe root). La boutique crée maintenant le dossier en `rwxrwxr-x`. Le fichier avait été copié dans `traitees/` avant l'échec : grâce à l'idempotence, le repasser n'a créé aucun doublon.
+
+**Questions du sujet**
+- *Airflow arrêté une heure ?* La boutique continue (elle n'écrit que des fichiers) : environ 600 fichiers s'accumulent à 10 commandes/min, et les clients voient « en cours de traitement » plus longtemps. Au redémarrage, pas de rattrapage de 30 exécutions (`catchup=False`) : le premier passage reprend tout ce qui attend (500 fichiers maximum par passage, le reste au suivant). Rien n'est perdu. Le DAG de qualité (étape 5) le signalera : fichiers en attente depuis plus de 10 minutes.
+- *Deux exécutions en même temps ?* Empêché par `max_active_runs=1`. Si cela arrivait, les deux verraient les mêmes fichiers : la base resterait juste (`ON CONFLICT`), mais le second déplacement échouerait (fichier déjà parti) et la tâche apparaîtrait en erreur sans conséquence sur les données.
+- *50 000 fichiers ?* Une tâche par fichier ne passe pas à l'échelle : Airflow limite le nombre de tâches dynamiques (1 024 par défaut) et chaque tâche coûte environ une seconde de démarrage. D'où la limite de 500 fichiers par passage : 50 000 fichiers = 100 passages = environ 3 h 20. Pour ce volume, il faudrait traiter les fichiers **par paquets** (une tâche pour 100 fichiers) ou, mieux, ne plus passer par des fichiers : c'est le rôle de Kafka à la journée 4.
+
+**Attention** : `src/chargement.py` recrée le schéma silver depuis les fichiers parquet de l'historique (`DROP SCHEMA silver CASCADE`). Le relancer **efface les commandes de la boutique** déjà ingérées. Pour les retrouver, il faudrait recopier les fichiers de `donnees/traitees/` dans `entrantes/` (l'idempotence le permet).
