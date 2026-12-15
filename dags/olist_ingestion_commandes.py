@@ -8,7 +8,7 @@ Toutes les 2 minutes :
 3. `compte_rendu` : fichiers traités et rejetés, lignes chargées, durée ; écrit dans les
    logs et dans la table public.journal_ingestion.
 
-Chaque fichier traité met à jour l'asset `postgres://postgres:5432/olist/silver/commandes` : c'est lui qui
+Chaque fichier traité met à jour l'asset `x-olist://postgres/olist/silver/commandes` : c'est lui qui
 déclenche le DAG olist_indicateurs_segments (indicateurs, segments, étoile).
 
 Toute la logique est dans src/ingestion.py : le DAG ne fait que l'orchestrer.
@@ -18,12 +18,10 @@ from pathlib import Path
 
 from airflow.sdk import Asset, dag, get_current_context, task
 
-import ingestion
-
 DONNEES = Path("/opt/airflow/donnees")
 CONNEXION = "olist_postgres"
 # Les commandes de silver : mises à jour ici, elles déclenchent olist_indicateurs_segments.
-COMMANDES = Asset("postgres://postgres:5432/olist/silver/commandes")
+COMMANDES = Asset(name="silver_commandes", uri="x-olist://postgres/olist/silver/commandes")
 
 
 @dag(
@@ -37,14 +35,18 @@ def olist_ingestion_commandes():
 
     @task
     def lister_fichiers():
+        import ingestion        # import dans la tâche : le DAG se charge plus vite (voir carnet)
         fichiers = ingestion.fichiers_en_attente(DONNEES / "entrantes")
         print(f"{len(fichiers)} fichier(s) en attente")
         return [str(f) for f in fichiers]
 
     # outlets : quand la tâche réussit, Airflow note une mise à jour de l'asset COMMANDES
+    # max_active_tis_per_dagrun : au plus 8 fichiers en parallèle (8 cœurs) ; au-delà, les
+    # tâches se gênent et le chargement du DAG dépasse son délai de 30 s (voir carnet)
     @task(map_index_template="{{ chemin.split('/')[-1] }}",   # le nom du fichier dans l'interface
-          outlets=[COMMANDES])
+          outlets=[COMMANDES], max_active_tis_per_dagrun=8)
     def traiter_fichier(chemin):
+        import ingestion
         from airflow.providers.postgres.hooks.postgres import PostgresHook
         conn = PostgresHook(postgres_conn_id=CONNEXION).get_conn()
         try:

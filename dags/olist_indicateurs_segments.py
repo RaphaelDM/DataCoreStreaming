@@ -1,7 +1,7 @@
 """Indicateurs, segments et modèle en étoile des clients touchés par l'ingestion.
 
 Pas d'horaire : le DAG se lance quand l'ingestion a mis à jour l'asset
-`postgres://postgres:5432/olist/silver/commandes` (vue « Assets » de l'interface).
+`x-olist://postgres/olist/silver/commandes` (vue « Assets » de l'interface).
 
     actualiser_indicateurs ──► mettre_a_jour_etoile ──► attribuer_segments ──► horodater
 
@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from airflow.sdk import Asset, dag, task
 
 CONNEXION = "olist_postgres"
-COMMANDES = Asset("postgres://postgres:5432/olist/silver/commandes")   # même URI que dans le DAG d'ingestion
+COMMANDES = Asset(name="silver_commandes", uri="x-olist://postgres/olist/silver/commandes")   # même URI que dans le DAG d'ingestion
 
 
 def _connexion():

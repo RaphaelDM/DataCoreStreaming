@@ -595,7 +595,7 @@ Aucune synchronisation à écrire : c'est la présence de la commande dans silve
  └──────────────┬──────────────────────────────────────────────┘
                 │ outlets : met à jour l'asset
                 ▼
-        ( asset  postgres://postgres:5432/olist/silver/commandes )
+        ( asset  x-olist://postgres/olist/silver/commandes )
                 │ déclenche (pas d'horaire)
                 ▼
  ┌─ DAG olist_indicateurs_segments ────────────────────────────┐
@@ -622,6 +622,14 @@ Aucune synchronisation à écrire : c'est la présence de la commande dans silve
  │   → choisir ─┬─ meilleur ET < 30 % de changements → publier  │
  │              └─ sinon → garder_ancien + ALERTE               │
  │   → gold.historique_modeles (le dernier publié = modèle actif)
+ └─────────────────────────────────────────────────────────────┘
+
+ ┌─ DAG olist_qualite (toutes les 10 min) ─────────────────────┐
+ │ 7 contrôles en parallèle, rouge si l'un échoue :            │
+ │  commandes sans article · montants négatifs · clients sans  │
+ │  position · paiements = articles · fraîcheur entrantes/     │
+ │  (< 10 min) · volume de rejets (variable Airflow) · étoile  │
+ │  → public.journal_qualite                                   │
  └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -689,11 +697,11 @@ lister_fichiers ──► traiter_fichier ×N (une tâche par fichier, .expand) 
 Code : `dags/olist_indicateurs_segments.py` (l'orchestration), `src/indicateurs.py` (gold et étoile, en incrémental) et `src/clustering.py` (segments). Tests : `tests/test_indicateurs.py`.
 
 ```
-ingestion : traiter_fichier ──(asset postgres://postgres:5432/olist/silver/commandes)──►
+ingestion : traiter_fichier ──(asset x-olist://postgres/olist/silver/commandes)──►
    actualiser_indicateurs ──► mettre_a_jour_etoile ──► attribuer_segments ──► horodater
 ```
 
-**Déclenchement par un asset, pas par un horaire.** La tâche `traiter_fichier` de l'ingestion déclare l'asset en sortie (`outlets`) ; le DAG a cet asset comme `schedule`. Il ne tourne donc que lorsqu'un fichier a été traité, et le lien entre les deux DAG est visible dans la vue « Assets ». L'URI d'exemple du sujet (`postgres://olist/commandes`) est refusée par le fournisseur Postgres d'Airflow 3, qui exige `postgres://hôte:port/base/schéma/table` : d'où `postgres://postgres:5432/olist/silver/commandes`.
+**Déclenchement par un asset, pas par un horaire.** La tâche `traiter_fichier` de l'ingestion déclare l'asset en sortie (`outlets`) ; le DAG a cet asset comme `schedule`. Il ne tourne donc que lorsqu'un fichier a été traité, et le lien entre les deux DAG est visible dans la vue « Assets ». **Choix de l'URI** : celle du sujet (`postgres://olist/commandes`) est refusée par le fournisseur Postgres d'Airflow 3, qui exige `postgres://hôte:port/base/schéma/table`. Mais une URI en `postgres://` a un coût caché : à la création de l'asset, Airflow charge les gestionnaires d'URI de **tous** les fournisseurs installés (dont Google Cloud, très lourd). Pendant la mesure de l'étape 6, 16 tâches `traiter_fichier` démarrées ensemble ont dépassé le délai de chargement du DAG (30 s) et ont échoué (« Dag not found ») ; leurs fichiers, restés dans `entrantes/`, ont été repris 2 minutes plus tard, sans perte mais avec du retard. Les schémas en `x-` sont prévus par Airflow pour les assets « maison » et ne déclenchent pas cette découverte : d'où `x-olist://postgres/olist/silver/commandes` (nom : `silver_commandes`).
 
 | Tâche | Ce qu'elle fait |
 |---|---|
@@ -744,3 +752,70 @@ entrainer_candidat ──► comparer ──► choisir (@task.branch) ─┬─
 **Pourquoi ne pas réentraîner à chaque commande ?** Un KMeans sur 95 000 clients prend environ 30 s, pour un effet nul (une commande ne déplace pas les centres). Surtout, le marketing a besoin de segments **stables** : les campagnes, les rapports « CA par segment » et les comparaisons d'un mois à l'autre supposent que « endormis » désigne le même groupe la semaine suivante. Si les numéros ou les noms changeaient chaque jour, un client recevrait une offre de réactivation le lundi et une offre de fidélité le mardi, et les chiffres d'un segment ne seraient plus comparables d'un jour à l'autre. D'où un réentraînement hebdomadaire, le même k, l'alignement des noms, et un seuil de 30 % de changements au-delà duquel on refuse le nouveau modèle.
 
 **Problème rencontré** : `PermissionError` à l'écriture de `standardisation_v2.joblib` ; `modeles/` avait été créé par root depuis Jupyter (`rwxr-xr-x`) alors qu'Airflow tourne avec l'utilisateur `airflow` (groupe root), comme pour `entrantes/` à l'étape 2. Corrigé par `docker compose exec -u root airflow chmod 775 /opt/airflow/modeles`.
+
+### Étape 5 : le DAG de qualité `olist_qualite`
+
+Code : `dags/olist_qualite.py` (l'orchestration) et `src/qualite.py` (les contrôles), tests : `tests/test_qualite.py`. Toutes les 10 minutes, sans rattrapage, sans nouvelle tentative (`retries = 0` : un contrôle rouge doit se voir tout de suite).
+
+**Une tâche par contrôle**, en parallèle : celle dont le contrôle ne passe pas échoue, le DAG passe au rouge et l'on voit directement lequel. Chaque mesure (valeur, seuil, détail) est aussi gardée dans `public.journal_qualite`, pour suivre l'historique des contrôles.
+
+| Contrôle | Règle | Seuil |
+|---|---|---|
+| commandes sans article | aucune commande de la boutique sans article | 0 |
+| montants négatifs | aucun prix, frais de port ou paiement négatif (silver et `fait_ventes`) | 0 |
+| clients sans position | aucune ligne courante de `dim_client` sans latitude ou longitude | 0 |
+| paiements = articles | commandes des dernières 24 h : total payé = prix + port | 0,01 R$ (comme l'ingestion) |
+| fraîcheur `entrantes/` | aucun CSV n'attend depuis plus de 10 minutes (date du fichier) | 10 min |
+| volume de rejets | fichiers rejetés sur la dernière heure | variable Airflow `qualite_seuil_rejets_heure` (5) |
+| étoile cohérente | CA et nombre de lignes de `fait_ventes` = ceux de `silver.articles` ; aucun fait sans dimension | égalité |
+
+**Décisions**
+- **Périmètre des contrôles de commande** : seulement les commandes postérieures au jeu Olist (après 2018), donc celles de la boutique. L'historique contient 775 commandes sans article (603 indisponibles, 164 annulées, mais aussi 5 `created`, 2 `invoiced`, 1 `shipped`) déjà auditées et documentées en partie 3 : contrôlées à chaque passage, elles rendraient le DAG rouge en permanence, et une alerte toujours rouge n'alerte plus personne.
+- **Volume de rejets** : on compte les fichiers `.txt` de raison, écrits au moment du rejet ; le CSV déplacé garde, lui, sa date de création par la boutique. Le seuil est une **variable Airflow** (Admin › Variables) : on l'ajuste sans toucher au code ni redéployer.
+- **Fraîcheur** : âge du fichier d'après sa date de modification ; les fichiers temporaires de la boutique (`.tmp`) sont ignorés comme à l'ingestion.
+
+**Test demandé par le sujet : ingestion arrêtée 15 minutes pendant que le robot tourne (15/12/2026)**
+
+| Heure (UTC) | Événement | DAG qualité |
+|---|---|---|
+| 09:41:11 | `olist_ingestion_commandes` mis en pause | |
+| 09:41:19 → 09:42:07 | le robot passe 5 commandes ; leurs CSV restent dans `entrantes/` | |
+| 09:50 (planifié) | le plus ancien fichier attend depuis 8,7 min | vert (normal : seuil 10 min) |
+| 09:51:50 | contrôle lancé à la main | **rouge** : seule la fraîcheur échoue, « 5 fichier(s) en attente, le plus ancien depuis 10.6 min », 3 au-delà de 10 min |
+| 09:56:21 | ingestion réactivée (15 min de pause) ; `entrantes/` vide à 09:56:37 | |
+| 10:00 et 10:10 (planifiés) | | vert : les 7 contrôles passent |
+
+La panne est donc détectée **au plus 10 min + 10 min = 20 min** après le premier fichier bloqué (seuil de fraîcheur + intervalle du DAG). Pour détecter plus tôt, il faudrait faire tourner le contrôle plus souvent ou baisser le seuil, au risque de fausses alertes : à 10 commandes/min, un fichier attend normalement jusqu'à 2 minutes.
+
+### Étape 6 : la fraîcheur du dashboard
+
+Script : `src/mesure_fraicheur.py`, lancé depuis jupyter pendant que le robot tourne à 10 commandes/min pendant 3 minutes. Chaque seconde, il note pour chaque commande le premier instant où elle est visible dans silver puis dans `gold.commandes`, la table que lit le dashboard (« 20 dernières commandes ») ; l'horloge est celle de PostgreSQL. La décomposition du délai vient des métadonnées d'Airflow (base `airflow` : passage de l'ingestion, début et fin de la tâche `traiter_fichier` de chaque fichier, début du DAG `olist_indicateurs_segments`). Le détail par commande est dans `donnees/mesure_fraicheur.csv`.
+
+On mesure l'arrivée dans `gold.commandes` plutôt que l'affichage dans les 20 dernières : à 10 commandes/min, un passage d'ingestion apporte jusqu'à 20 commandes d'un coup, et une commande peut être poussée hors des 20 dernières par ses voisines du même lot au moment même où elle arrive.
+
+**Résultat : 30 commandes**
+
+| Partie du délai | Moyenne | Min | Max | D'où elle vient |
+|---|---|---|---|---|
+| 1. écriture du CSV | 0,0 s | 0,0 s | 0,0 s | la boutique écrit le fichier pendant la requête « Commander » |
+| 2. attente du passage planifié | **51,1 s** | −1,9 s | 118,1 s | l'ingestion passe toutes les 2 min : 0 à 120 s, 60 s en moyenne théorique |
+| 3. démarrage de la tâche | 5,3 s | 2,2 s | 12,4 s | lister les fichiers, puis lancer un processus par fichier (8 à la fois) |
+| 4. nettoyage + chargement silver | 3,8 s | 2,1 s | 5,4 s | lecture, `nettoyage.py`, transaction, rangement du fichier |
+| 5. attente du DAG 3 (asset) | 4,8 s | −4,7 s | 15,2 s | le planificateur voit la mise à jour de l'asset et crée l'exécution |
+| 6. DAG 3 jusqu'à gold | 5,2 s | 2,6 s | 8,4 s | calcul de gold.commandes et des indicateurs des clients touchés |
+| **total : clic → dashboard** | **70,2 s** | **14,9 s** | **133,0 s** | |
+
+- **L'attente de la planification fait 73 % du délai** (51 s sur 70 s). Le traitement lui-même (parties 3 à 6) prend environ 19 s.
+- Valeurs négatives : la liste des fichiers est faite quelques secondes après l'heure du passage, donc une commande passée juste après 10:08:00 est encore prise par le passage de 10:08 (partie 2 négative). Le DAG 3 démarre dès qu'une première tâche du lot a mis l'asset à jour ; une commande dont la transaction était déjà validée, mais dont la tâche rangeait encore le fichier, part avec lui (partie 5 négative).
+- **Première mesure, avant correction : 130,6 s en moyenne, 255 s au maximum.** Au passage de 10:00, 16 tâches `traiter_fichier` sur 20 ont échoué (« Dag not found ») : lancées toutes ensemble, elles ont dépassé le délai de 30 s de chargement du DAG. En cause, l'asset en `postgres://` qui chargeait tous les fournisseurs d'Airflow (voir l'étape 3), pandas importé en tête du fichier du DAG, et aucune limite au parallélisme. Les fichiers sont restés dans `entrantes/` et ont été repris à 10:02 : rien n'a été perdu, mais ces commandes ont mis 4 minutes au lieu de 2. Corrections : asset en `x-olist://`, `import ingestion` déplacé dans les tâches (chargement du DAG de 9,9 s à environ 4 s hors contention), au plus 8 fichiers en parallèle (`max_active_tis_per_dagrun=8`, comme le nombre de cœurs). Après correction : 0 échec, 70 s en moyenne.
+
+**Ce délai est-il acceptable ? (liste des éléments du dashboard, partie 11)**
+
+| Élément | Délai actuel | Acceptable ? |
+|---|---|---|
+| 20 dernières commandes | 15 s à 2 min 15 | **Non** pour sa question (« le site vend-il en ce moment ? une rafale d'annulations ? ») : une panne ou une rafale se voit avec 1 à 2 minutes de retard, et la démo « la commande apparaît en direct » n'est pas tenue. C'est le candidat n° 1 pour le temps réel (Kafka + Flink, journée 4). |
+| Heure de dernière mise à jour | mise à jour par le DAG 3, donc avec le même retard | Oui : elle sert justement à dire de quand datent les données. À compléter en journée 4 par l'heure du dernier événement reçu en direct. |
+| Liste des clients avec leur segment | environ 1 min 10 après la commande ; le modèle change au plus une fois par semaine | **Oui** : on cible une campagne marketing sur des jours ou des semaines, pas à la seconde. Le batch Airflow suffit. |
+| Indicateurs calculés sur l'étoile (CA par mois et par État) | mêmes 70 s | Oui : des chiffres mensuels n'ont pas besoin d'être à la seconde. |
+
+Conclusion pour la journée 4 : seul le flux des commandes récentes, et les compteurs du type « commandes et chiffre d'affaires de la dernière minute », justifient le temps réel. Le reste (segments, indicateurs clients, analyses de l'étoile) peut rester en batch. Le plancher du batch est l'intervalle de planification : passer l'ingestion à 1 minute diviserait l'attente par deux, mais avec un passage toutes les minutes, même à vide, sans descendre sous une quinzaine de secondes de traitement.
