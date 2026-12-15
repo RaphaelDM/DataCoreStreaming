@@ -1,12 +1,14 @@
 from contextlib import asynccontextmanager
+import os
 from datetime import datetime, timezone
 from decimal import Decimal
+import json
+import time
 from pathlib import Path
-import os
 import uuid
 
 from fastapi import APIRouter, Depends, FastAPI, Form, HTTPException, Request, status
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
@@ -16,8 +18,9 @@ from boutique import config
 from boutique.auth import admin_requis, client_connecte, client_requis
 from boutique.db import connection, start_database, stop_database
 from boutique.models import Registration, simplifier_ville
-from boutique.orders import montant, preparer_commande
+from boutique.orders import montant, publier_commande
 from boutique.security import csrf_token, hash_password, verify_csrf, verify_password
+from confluent_kafka import Consumer
 
 templates = Jinja2Templates(directory=str(Path(__file__).with_name("templates")))
 def format_montant(value):
@@ -503,28 +506,15 @@ def commander(
 
     order_id = uuid.uuid4().hex
     created_at = datetime.now(timezone.utc)
-    csv_filename, temporary_path, final_path = preparer_commande(
-        order_id, account, order_items, payment_type, installments, total, created_at
-    )
+    # Kafka est l'unique point d'écriture de la commande. Le consommateur
+    # ecrivain-csv crée ensuite le CSV consommé par Airflow.
     try:
-        with connection() as conn:
-            with conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        INSERT INTO boutique.orders (order_id, account_id, created_at, total, csv_filename)
-                        VALUES (%s, %s, %s, %s, %s)
-                        """,
-                        (order_id, account["account_id"], created_at, total, csv_filename),
-                    )
-                os.replace(temporary_path, final_path)
-    except Exception:
-        if final_path.exists():
-            final_path.unlink()
-        raise
-    finally:
-        if temporary_path.exists():
-            temporary_path.unlink()
+        publier_commande(order_id, account, order_items, payment_type, installments, total, created_at)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="La commande n'a pas été confirmée : le service événementiel est indisponible. Réessayez.",
+        ) from exc
     request.session["cart"] = {}
     return RedirectResponse("/compte", status_code=status.HTTP_303_SEE_OTHER)
 
@@ -571,6 +561,45 @@ def admin_dashboard(request: Request):
         ("gold",),
     )
     return render(request, "admin_dashboard.html", orders=latest, updated_at=updated["updated_at"])
+
+
+@admin_router.get("/events")
+def admin_events():
+    """Flux SSE des commandes enrichies par Flink ; chaque navigateur a son groupe."""
+    def generate():
+        consumer = Consumer({
+            "bootstrap.servers": os.environ.get(
+                "KAFKA_BOOTSTRAP_SERVERS", "kafka1:29092,kafka2:29092,kafka3:29092"
+            ),
+            "group.id": f"olist-dashboard-sse-{uuid.uuid4().hex}",
+            "auto.offset.reset": "latest",
+            "enable.auto.commit": False,
+            "isolation.level": "read_committed",
+        })
+        consumer.subscribe([os.environ.get("COMMANDES_ENRICHIES_TOPIC", "olist.commandes.enrichies")])
+        last_heartbeat = time.monotonic()
+        try:
+            yield "retry: 3000\\n\\n"
+            while True:
+                message = consumer.poll(1.0)
+                if message is not None and not message.error():
+                    try:
+                        payload = json.loads(message.value().decode("utf-8"))
+                        yield "data: " + json.dumps(payload, ensure_ascii=False) + "\\n\\n"
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        # Un message mal formé ne doit pas casser la connexion SSE.
+                        continue
+                elif time.monotonic() - last_heartbeat >= 15:
+                    yield ": keep-alive\\n\\n"
+                    last_heartbeat = time.monotonic()
+        finally:
+            consumer.close()
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @admin_router.get("/clients")

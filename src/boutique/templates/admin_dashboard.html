@@ -25,4 +25,36 @@
     </table></div>
   {% else %}<p class="empty-state">Aucune commande n’est disponible dans les tables gold.</p>{% endif %}
 </section>
+<section class="account-section">
+  <h2>Commandes en direct</h2>
+  <p class="muted">Source : Kafka → Flink → SSE. Les événements apparaissent après enrichissement.</p>
+  <ul id="realtime-orders" class="list-unstyled" aria-live="polite"></ul>
+  <p id="realtime-status" class="muted">Connexion au flux temps réel…</p>
+</section>
+<script>
+(() => {
+  const list = document.getElementById("realtime-orders");
+  const status = document.getElementById("realtime-status");
+  if (!window.EventSource) {
+    status.textContent = "Ce navigateur ne prend pas en charge les événements SSE.";
+    return;
+  }
+  const stream = new EventSource("/admin/events");
+  stream.onopen = () => { status.textContent = "Flux temps réel connecté."; };
+  stream.onerror = () => { status.textContent = "Flux interrompu : reconnexion automatique…"; };
+  stream.onmessage = (message) => {
+    try {
+      const order = JSON.parse(message.data);
+      const item = document.createElement("li");
+      const when = order.event_time ? new Date(order.event_time).toLocaleTimeString() : "heure inconnue";
+      item.textContent = `${when} — ${order.order_id} — ${order.customer_state || "État inconnu"} — ${order.segment || "segment inconnu"} — ${order.total ?? "montant inconnu"} R$`;
+      list.prepend(item);
+      while (list.children.length > 20) list.lastElementChild.remove();
+    } catch (_) {
+      status.textContent = "Un événement reçu n'a pas pu être affiché.";
+    }
+  };
+  window.addEventListener("beforeunload", () => stream.close(), { once: true });
+})();
+</script>
 {% endblock %}

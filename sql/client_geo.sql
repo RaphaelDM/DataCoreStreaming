@@ -6,12 +6,12 @@
 -- la commune (référentiel officiel IBGE des municipalités brésiliennes), plus un
 -- léger décalage aléatoire de 1 à 8 km selon la taille de la ville.
 SET client_encoding = 'UTF8';
-CREATE TABLE client_geo (
+CREATE TABLE IF NOT EXISTS public.client_geo (
     customer_id  VARCHAR(32)  PRIMARY KEY,
     latitude     NUMERIC(9,6) NOT NULL CHECK (latitude  BETWEEN -34 AND 6),
     longitude    NUMERIC(9,6) NOT NULL CHECK (longitude BETWEEN -74 AND -34)
 );
-INSERT INTO client_geo (customer_id, latitude, longitude) VALUES
+INSERT INTO public.client_geo (customer_id, latitude, longitude) VALUES
 ('00012a2ce6f8dcda20d059ce98491703',-23.569282,-46.776722),
 ('000161a058600d5901f007fab4c27140',-20.494198,-45.123617),
 ('0001fd6190edaaf884bcaf3d49edf079',-18.730934,-40.384162),
@@ -99551,5 +99551,6 @@ INSERT INTO client_geo (customer_id, latitude, longitude) VALUES
 ('fffeda5b6d849fbd39689bb92087f431',-22.86594,-43.226898),
 ('ffff42319e9b2d713724ae527742af25',-23.595235,-46.777625),
 ('ffffa3172527f765de70084a7e53aae8',-21.418793,-45.926926),
-('ffffe8b65bbe3087b653a978c870db99',-23.543572,-46.803779);
-ANALYZE client_geo;
+('ffffe8b65bbe3087b653a978c870db99',-23.543572,-46.803779)
+ON CONFLICT (customer_id) DO UPDATE SET latitude=EXCLUDED.latitude, longitude=EXCLUDED.longitude;
+ANALYZE public.client_geo;
