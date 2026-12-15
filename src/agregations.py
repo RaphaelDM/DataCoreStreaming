@@ -270,7 +270,7 @@ def table_produits(produits, articles, avis_resume):
 
 # --------------------------------------------------------------------------- indicateurs clients
 
-def indicateurs_clients(commandes):
+def indicateurs_clients(commandes, date_reference=None):
     """Étape 6 : une ligne par personne (customer_unique_id), modèle RFM + indicateurs pour le clustering.
 
     On ne compte que les **vrais achats** : commande ni annulée ni indisponible, et avec un montant
@@ -281,6 +281,10 @@ def indicateurs_clients(commandes):
 
     La récence est comptée à partir de la date d'achat la plus récente de ces commandes (consigne du TP).
     Le montant est `montant_total` (produits + port), comme le chiffre d'affaires de l'étoile.
+
+    date_reference : à fournir quand `commandes` ne contient qu'une partie des clients (mise à
+    jour incrémentale par Airflow) : la récence doit être comptée depuis la dernière vraie
+    commande de TOUT le jeu, pas seulement de ces clients.
     """
     colonnes_requises = {"customer_unique_id", "order_id", "order_purchase_timestamp", "montant_total",
                          "est_annulee", "customer_state", "nb_articles", "nb_categories", "note",
@@ -290,7 +294,8 @@ def indicateurs_clients(commandes):
         raise KeyError(f"colonnes manquantes pour les indicateurs clients : {sorted(manquantes)}")
 
     c = commandes[~commandes.est_annulee.astype(bool) & commandes.montant_total.notna()].copy()
-    date_reference = c.order_purchase_timestamp.max()
+    if date_reference is None:
+        date_reference = c.order_purchase_timestamp.max()
     # en retard : vide si pas encore livrée (sinon une commande en route compterait comme « à l'heure »)
     c["en_retard"] = (c.retard_jours > 0).where(c.retard_jours.notna())
     c["plusieurs_fois"] = c.paye_en_plusieurs_fois.astype(float)

@@ -16,9 +16,11 @@ Ce que fait le script
    gold.dim_client (dimension à évolution lente de type 2).
 
 Les fonctions sans accès à la base (preparation, evaluer_k, choisir_k, entrainer,
-nommer_segments, attribuer_segments) servent aussi au DAG Airflow : il chargera le
-modèle enregistré et appellera attribuer_segments sur les clients touchés, sans
-réentraîner.
+nommer_segments, attribuer_segments) servent aussi aux DAG Airflow :
+- olist_indicateurs_segments charge le modèle ACTIF (version_active) et appelle
+  attribuer_segments sur les clients touchés, sans réentraîner ;
+- olist_reentrainement réentraîne avec le même k, compare au modèle actif
+  (comparer_modeles, decider) et ne publie le nouveau que s'il est meilleur et stable.
 """
 import io
 import json
@@ -197,6 +199,134 @@ def derniere_version(dossier=MODELES):
 def prochaine_version(dossier=MODELES):
     versions = versions_disponibles(dossier)
     return f"v{versions[-1] + 1}" if versions else "v1"
+
+
+# ---------------------------------------------------------------- réentraînement (Airflow)
+
+SEUIL_CHANGEMENT = 0.30    # au-delà, trop de clients changent de segment : on garde l'ancien
+
+
+def echantillon_fixe(n, taille=TAILLE_ECHANTILLON, graine=GRAINE):
+    """Les mêmes lignes à chaque appel : les silhouettes de deux modèles sont comparables."""
+    rng = np.random.default_rng(graine)
+    return np.sort(rng.choice(n, size=min(taille, n), replace=False))
+
+
+def aligner_noms(ids_anciens, ids_nouveaux, noms_anciens, noms_nouveaux):
+    """Fait correspondre chaque segment du nouveau modèle à un segment de l'ancien.
+
+    KMeans numérote ses groupes au hasard : sans alignement, « endormis » pourrait devenir le
+    groupe 2 au lieu du 0 et le marketing verrait ses segments changer de nom. On apparie les
+    groupes qui partagent le plus de clients (algorithme hongrois sur le tableau croisé), le
+    nouveau groupe reprend le nom de l'ancien, et on mesure la part des clients qui changent
+    vraiment de segment.
+    Renvoie (noms du nouveau modèle, part des clients qui changent de segment).
+    """
+    from scipy.optimize import linear_sum_assignment
+
+    croise = pd.crosstab(pd.Series(ids_nouveaux, name="nouveau"),
+                         pd.Series(ids_anciens, name="ancien"))
+    lignes, colonnes = linear_sum_assignment(-croise.to_numpy())
+    noms = dict(noms_nouveaux)
+    gardes = 0
+    for i, j in zip(lignes, colonnes):
+        noms[int(croise.index[i])] = noms_anciens[int(croise.columns[j])]
+        gardes += int(croise.iat[i, j])
+    return noms, round(1 - gardes / len(ids_anciens), 4)
+
+
+def comparer_modeles(df, ancien, nouveau, noms_anciens, noms_nouveaux):
+    """Compare deux modèles (prep, kmeans) sur les mêmes clients.
+
+    - silhouette de chacun sur un échantillon fixe (chacun dans son propre espace standardisé) ;
+    - taille des segments ;
+    - part des clients qui changeraient de segment (après alignement des noms).
+    """
+    idx = echantillon_fixe(len(df))
+    X_a = ancien[0].transform(df[VARIABLES])
+    X_n = nouveau[0].transform(df[VARIABLES])
+    ids_a, ids_n = ancien[1].predict(X_a), nouveau[1].predict(X_n)
+    noms, part = aligner_noms(ids_a, ids_n, noms_anciens, noms_nouveaux)
+
+    def tailles(ids, noms_):
+        return {noms_[int(i)]: int(n) for i, n in zip(*np.unique(ids, return_counts=True))}
+
+    return {
+        "silhouette_ancien": round(float(silhouette_score(X_a[idx], ids_a[idx])), 4),
+        "silhouette_nouveau": round(float(silhouette_score(X_n[idx], ids_n[idx])), 4),
+        "tailles_ancien": tailles(ids_a, noms_anciens),
+        "tailles_nouveau": tailles(ids_n, noms),
+        "part_changement": part,
+        "noms": {str(i): n for i, n in noms.items()},
+    }
+
+
+def decider(comparaison, seuil=SEUIL_CHANGEMENT):
+    """Publier seulement si le nouveau modèle est meilleur ET stable ; sinon garder l'ancien."""
+    meilleur = comparaison["silhouette_nouveau"] > comparaison["silhouette_ancien"]
+    stable = comparaison["part_changement"] < seuil
+    raisons = []
+    if not meilleur:
+        raisons.append(f"silhouette {comparaison['silhouette_nouveau']} <= "
+                       f"{comparaison['silhouette_ancien']}")
+    if not stable:
+        raisons.append(f"{comparaison['part_changement']:.0%} des clients changeraient "
+                       f"de segment (seuil {seuil:.0%})")
+    return meilleur and stable, "; ".join(raisons) or "meilleur et stable"
+
+
+def initialiser_historique(conn, dossier=MODELES):
+    """Crée gold.historique_modeles ; la première fois, y inscrit le modèle v1 de l'étape 7."""
+    with conn.cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS gold.historique_modeles (
+                version             TEXT PRIMARY KEY,
+                date_entrainement   TIMESTAMPTZ NOT NULL,
+                k                   INTEGER     NOT NULL,
+                version_comparee    TEXT,
+                silhouette          DOUBLE PRECISION NOT NULL,  -- du modèle, sur l'échantillon fixe
+                silhouette_comparee DOUBLE PRECISION,           -- de l'ancien, mêmes données
+                part_changement     DOUBLE PRECISION,
+                tailles             JSONB,
+                publie              BOOLEAN     NOT NULL,
+                decision            TEXT        NOT NULL,
+                date_decision       TIMESTAMPTZ NOT NULL DEFAULT now()
+            )""")
+        cur.execute("SELECT count(*) FROM gold.historique_modeles")
+        if cur.fetchone()[0] == 0:
+            meta = json.loads((dossier / "segments_v1.json").read_text(encoding="utf-8"))
+            cur.execute("""
+                INSERT INTO gold.historique_modeles
+                    (version, date_entrainement, k, silhouette, publie, decision, date_decision)
+                VALUES ('v1', %s, %s, %s, TRUE, 'modèle initial (étape 7)', %s)""",
+                        (meta["date_entrainement"], meta["k"], meta["silhouette"],
+                         meta["date_entrainement"]))
+    conn.commit()
+
+
+def version_active(conn):
+    """Le dernier modèle PUBLIÉ (un modèle entraîné mais refusé n'est jamais utilisé)."""
+    initialiser_historique(conn)
+    with conn.cursor() as cur:
+        cur.execute("""SELECT version FROM gold.historique_modeles WHERE publie
+                       ORDER BY date_decision DESC LIMIT 1""")
+        return cur.fetchone()[0]
+
+
+def historiser(conn, version, date_entrainement, k, version_comparee, comparaison, publie, decision):
+    with conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO gold.historique_modeles
+                (version, date_entrainement, k, version_comparee, silhouette, silhouette_comparee,
+                 part_changement, tailles, publie, decision)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (version) DO NOTHING""",
+                    (version, date_entrainement, k, version_comparee,
+                     comparaison["silhouette_nouveau"], comparaison["silhouette_ancien"],
+                     comparaison["part_changement"],
+                     json.dumps(comparaison["tailles_nouveau"], ensure_ascii=False),
+                     publie, decision))
+    conn.commit()
 
 
 @contextmanager

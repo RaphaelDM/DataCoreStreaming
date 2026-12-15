@@ -578,6 +578,55 @@ Aucune synchronisation à écrire : c'est la présence de la commande dans silve
 
 ## 12. Airflow (demi-journée 3)
 
+### Vue d'ensemble : comment la chaîne fonctionne
+
+```
+ ┌───────────── BOUTIQUE (localhost:8000) ─────────────┐
+ │ Client : inscription → panier → « Commander »       │
+ │   ├─ boutique.orders  (statut « processing »)       │
+ │   └─ CSV  donnees/entrantes/commande_<heure>_<id>.csv
+ └───────────────────────────┬─────────────────────────┘
+                             │
+                             ▼  toutes les 2 min
+ ┌─ DAG olist_ingestion_commandes ─────────────────────────────┐
+ │ lister_fichiers → traiter_fichier ×N (.expand) → compte_rendu│
+ │   nettoyage.py → silver.clients/commandes/articles/paiements │
+ │   fichier → traitees/AAAA-MM-JJ/  ou  rejetees/ + .txt       │
+ └──────────────┬──────────────────────────────────────────────┘
+                │ outlets : met à jour l'asset
+                ▼
+        ( asset  postgres://postgres:5432/olist/silver/commandes )
+                │ déclenche (pas d'horaire)
+                ▼
+ ┌─ DAG olist_indicateurs_segments ────────────────────────────┐
+ │ 1. actualiser_indicateurs                                   │
+ │      nouvelles commandes silver → gold.commandes            │
+ │      leurs clients seulement  → gold.indicateurs_clients    │
+ │ 2. mettre_a_jour_etoile                                     │
+ │      dim_date, dim_produit, dim_vendeur, dim_client         │
+ │      PUIS fait_ventes                                       │
+ │ 3. attribuer_segments                                       │
+ │      modèle ACTIF (historique_modeles) → predict            │
+ │      → gold.segments_clients + dim_client (SCD 2)           │
+ │ 4. horodater → gold.etat_donnees (heure du dashboard)       │
+ └──────────────┬──────────────────────────────────────────────┘
+                ▼
+ ┌─ DASHBOARD ADMIN (localhost:8000/admin) ─┐   ┌─ « Mon compte » client ───┐
+ │ 20 dernières commandes, heure de MAJ,    │   │ « en cours de traitement » │
+ │ clients et segment                       │   │ → « approuvée »            │
+ └──────────────────────────────────────────┘   └────────────────────────────┘
+
+ ┌─ DAG olist_reentrainement (@weekly / à la main) ────────────┐
+ │ entrainer_candidat (même k) → modeles/vN                    │
+ │   → comparer (silhouette, tailles, % de clients qui changent)│
+ │   → choisir ─┬─ meilleur ET < 30 % de changements → publier  │
+ │              └─ sinon → garder_ancien + ALERTE               │
+ │   → gold.historique_modeles (le dernier publié = modèle actif)
+ └─────────────────────────────────────────────────────────────┘
+```
+
+**Asset** : une donnée que produit un DAG (ici, les commandes de silver). Une tâche la déclare en sortie (`outlets`) ; un autre DAG la prend comme `schedule` et se lance dès qu'elle a été mise à jour, au lieu de tourner sur un horaire. Le traitement suit donc l'arrivée des données, et le lien entre les deux DAG est visible dans la vue « Assets » d'Airflow.
+
 ### Étape 1 : Airflow dans le docker-compose
 
 - **Service `airflow`** : image construite depuis `apache/airflow:3.1.3` (`airflow/Dockerfile`) avec pandas, pyarrow, scikit-learn et joblib. Commande `standalone` (serveur web, scheduler, dag-processor et triggerer dans un seul conteneur). Interface : http://localhost:8081, sans écran de connexion (`simple_auth_manager_all_admins`, acceptable en formation uniquement).
@@ -635,14 +684,63 @@ lister_fichiers ──► traiter_fichier ×N (une tâche par fichier, .expand) 
 
 **Attention** : `src/chargement.py` recrée le schéma silver depuis les fichiers parquet de l'historique (`DROP SCHEMA silver CASCADE`). Le relancer **efface les commandes de la boutique** déjà ingérées. Pour les retrouver, il faudrait recopier les fichiers de `donnees/traitees/` dans `entrantes/` (l'idempotence le permet).
 
-### Étape 3 : le DAG des indicateurs et des segments
+### Étape 3 : le DAG des indicateurs et des segments `olist_indicateurs_segments`
 
-Code : `dags/olist_indicateurs_segments.py` (orchestration) et `src/indicateurs.py` (agrégation depuis silver). Le DAG s'exécute toutes les deux minutes, comme l'ingestion, mais ne fait rien s'il n'y a pas de nouvelle commande dans silver.
+Code : `dags/olist_indicateurs_segments.py` (l'orchestration), `src/indicateurs.py` (gold et étoile, en incrémental) et `src/clustering.py` (segments). Tests : `tests/test_indicateurs.py`.
 
-Lorsqu'une nouvelle commande existe, le traitement reconstruit les commandes gold avec les fonctions partagées de `agregations.py`, met à jour `gold.commandes` et `gold.indicateurs_clients` dans une transaction cohérente, ajoute les nouveaux clients à `gold.dim_client`, puis attribue les segments avec le modèle le plus récent. Les indicateurs sont recalculés sur l'ensemble des commandes pour préserver les récences et les agrégats par client. L'attribution de segments est idempotente et conserve l'historique SCD 2.
+```
+ingestion : traiter_fichier ──(asset postgres://postgres:5432/olist/silver/commandes)──►
+   actualiser_indicateurs ──► mettre_a_jour_etoile ──► attribuer_segments ──► horodater
+```
 
-### Étape 4 : le DAG de réentraînement
+**Déclenchement par un asset, pas par un horaire.** La tâche `traiter_fichier` de l'ingestion déclare l'asset en sortie (`outlets`) ; le DAG a cet asset comme `schedule`. Il ne tourne donc que lorsqu'un fichier a été traité, et le lien entre les deux DAG est visible dans la vue « Assets ». L'URI d'exemple du sujet (`postgres://olist/commandes`) est refusée par le fournisseur Postgres d'Airflow 3, qui exige `postgres://hôte:port/base/schéma/table` : d'où `postgres://postgres:5432/olist/silver/commandes`.
 
-Code : `dags/olist_reentrainement.py`. Ce DAG est déclenché manuellement depuis Airflow. Il entraîne le modèle sur les indicateurs à jour, choisit `k` selon la silhouette et publie une nouvelle version (`v2`, `v3`, etc.) sans écraser les artefacts existants. Le modèle fraîchement entraîné est aussi appliqué aux clients et met à jour l'historique des segments.
+| Tâche | Ce qu'elle fait |
+|---|---|
+| `actualiser_indicateurs` | repère les commandes de silver absentes de gold, calcule **leurs seules** lignes de `gold.commandes` (mêmes fonctions d'`agregations.py` que l'historique), puis recalcule `indicateurs_clients` **pour leurs seuls clients**, à partir de toutes leurs commandes ; une transaction |
+| `mettre_a_jour_etoile` | pour les articles absents de `fait_ventes` : `dim_date`, `dim_produit`, `dim_vendeur`, `dim_client`, **puis** `fait_ventes` ; une transaction, et échec si un article n'a pas pu entrer dans les faits |
+| `attribuer_segments` | charge le **modèle actif** (dernier publié dans `historique_modeles`), `predict` sur les clients touchés, upsert dans `segments_clients`, SCD 2 dans `dim_client` |
+| `horodater` | `gold.etat_donnees.updated_at` = l'heure affichée en haut du dashboard |
 
-Les deux DAGs partagent un verrou advisory PostgreSQL afin que l'attribution courante n'ouvre pas un modèle pendant son réentraînement.
+Chaque tâche repère elle-même ce qui lui manque (commandes absentes de gold, articles absents des faits, clients sans segment) : si l'une échoue, le passage suivant rattrape. Tout est en `ON CONFLICT` : relancer le DAG ne crée aucun doublon.
+
+**Décisions**
+- **Récence des clients touchés** : comptée depuis la dernière vraie commande de tout `gold.commandes` (paramètre `date_reference` d'`indicateurs_clients`), sinon un client ne verrait que ses propres commandes et aurait toujours une récence de 0. Les autres clients gardent leur récence calculée au dernier recalcul complet. Limite propre à la simulation : la boutique commande en 2026 et l'historique s'arrête en 2018 ; la référence fait donc un saut de 8 ans. Un recalcul complet ferait de tous les clients historiques des « endormis » : c'est une raison de plus pour ne recalculer que les clients touchés.
+- **Position des nouveaux clients** : ils ne sont pas dans `client_geo` (fourni pour les 99 441 clients historiques). On prend le point médian de leur code postal (`gold.geo_par_code_postal`), pour la carte du dashboard et pour le contrôle « aucun client sans position ».
+- **Dimensions avant les faits** : une ligne de `fait_ventes` porte les clés de substitution de ses dimensions (`client_key`, `produit_key`…) et des clés étrangères. Sans la dimension, la jointure ne trouve pas la clé et l'article serait perdu (ou la FK refuserait la ligne). Les dates de la boutique (2026) n'existaient pas dans `dim_date` (2016-2018) : elles sont ajoutées au fil de l'eau.
+- **Segment qui change → SCD type 2** (déjà dans `enregistrer_segments`) : on ferme la ligne courante de `dim_client` et on en ouvre une nouvelle. Les ventes passées restent attachées à l'ancienne ligne : **le chiffre d'affaires par segment du mois dernier ne change pas** quand un client change de segment aujourd'hui. En écrasant le segment, tout le passé du client basculerait dans son nouveau segment et les rapports déjà présentés changeraient.
+- **Verrou PostgreSQL partagé** avec le réentraînement (`pg_advisory_lock`) : on n'attribue pas de segment pendant qu'un nouveau modèle est publié.
+
+**Corrections par rapport à la première version** : elle tournait toutes les 2 minutes au lieu d'être déclenchée par l'asset ; elle recalculait toutes les commandes et tous les clients ; elle ne mettait à jour ni l'étoile ni l'heure du dashboard ; et elle plantait (`Decimal * float`) car psycopg2 renvoie les `NUMERIC` en `Decimal` alors qu'`agregations.py` attend des `float` (la lecture `indicateurs.lire` convertit maintenant les types).
+
+**Mesures (15/12/2026)**
+- Rattrapage des 36 commandes de la boutique restées en attente (12 clients) : 36 commandes dans gold, 12 personnes et 1 date dans les dimensions, 88 articles dans `fait_ventes`, 12 segments ; **22 s** pour tout le DAG.
+- Contrôles : CA de `fait_ventes` = CA de `silver.articles` = 13 604 421,91 R$ (112 738 lignes des deux côtés), aucune commande de silver absente de gold, aucun client courant sans position.
+- Relance immédiate : 0 commande, 0 article, 0 segment : aucun doublon.
+- Les 12 clients du robot sont tous « fidèles » : le robot fait passer 2 à 4 commandes à chacun, alors que 97 % des clients Olist n'en ont qu'une. Le segment est juste ; c'est le robot qui n'est pas réaliste sur ce point.
+- De bout en bout avec l'asset : 5 commandes du robot (09:25:46) → ingestion de 09:26 → `olist_indicateurs_segments` déclenché automatiquement (`asset_triggered`) à 09:26:14, succès en 21 s.
+
+- Second passage automatique (09:28) : les 4 fichiers restants ingérés, le DAG redéclenché par l'asset ; les 5 commandes du robot sont dans gold (statut « approuvée » dans l'historique du client) et leurs clients ont un segment.
+
+### Étape 4 : le DAG de réentraînement `olist_reentrainement`
+
+Code : `dags/olist_reentrainement.py` ; fonctions `comparer_modeles`, `aligner_noms`, `decider`, `historiser`, `version_active` dans `src/clustering.py` (testées dans `tests/test_clustering.py`). Planifié chaque semaine (`@weekly`), déclenché à la main pendant le TP.
+
+```
+entrainer_candidat ──► comparer ──► choisir (@task.branch) ─┬─► publier
+                                                             └─► garder_ancien (alerte)
+```
+
+1. **`entrainer_candidat`** : réentraîne sur tous les indicateurs avec **le même k** que le modèle actif (sinon les segments ne sont plus comparables) et enregistre le candidat dans `modeles/` (`vN`, date dans le `.json`), qu'il soit publié ou non.
+2. **`comparer`** : sur les mêmes clients, silhouette de chaque modèle sur l'**échantillon fixe** de 10 000 personnes, taille des segments, part des clients qui changeraient de segment. KMeans numérote ses groupes au hasard : les groupes du candidat sont d'abord **appariés** à ceux de l'ancien modèle (ceux qui partagent le plus de clients, algorithme hongrois) et reprennent leur nom. Sans cela, « endormis » pourrait devenir le groupe 2 et presque tous les clients sembleraient changer de segment.
+3. **`choisir`** : publié si la silhouette est **meilleure** ET que **moins de 30 %** des clients changent de segment ; sinon l'ancien est gardé et une **alerte** (`ALERTE réentraînement…`, niveau warning) est écrite dans les journaux.
+4. **`gold.historique_modeles`** : une ligne par modèle (version, date, k, modèle comparé, silhouettes, part de changement, tailles, publié ou non, raison). Le modèle **actif** est le dernier publié : c'est lui que charge `olist_indicateurs_segments`, jamais un candidat refusé. v1 (étape 7) y est inscrit à la création de la table.
+5. **`publier`** : sous le verrou partagé, segments de tous les clients avec le nouveau modèle ; les changements passent en SCD 2 dans `dim_client`.
+
+**Corrections par rapport à la première version** : elle rechoisissait k, ne comparait rien, publiait toujours le nouveau modèle et le mettait aussitôt en service (l'attribution prenait le fichier le plus récent), sans `historique_modeles`. Le DAG n'était pas planifié.
+
+**Mesure (15/12/2026)** : candidat v2 entraîné sur 94 998 clients (k = 4) en 36 s pour tout le DAG. Silhouette 0,2498 contre 0,2498 pour v1 sur le même échantillon ; 0,3 % des clients changeraient de segment (tailles quasi identiques : récents 38 697 / 38 587, endormis 37 461 / 37 602…). **Pas meilleur → v1 gardé**, alerte dans les journaux, v2 historisé avec `publie = false`. C'est attendu : 15 clients de plus sur 95 000 ne changent pas les groupes.
+
+**Pourquoi ne pas réentraîner à chaque commande ?** Un KMeans sur 95 000 clients prend environ 30 s, pour un effet nul (une commande ne déplace pas les centres). Surtout, le marketing a besoin de segments **stables** : les campagnes, les rapports « CA par segment » et les comparaisons d'un mois à l'autre supposent que « endormis » désigne le même groupe la semaine suivante. Si les numéros ou les noms changeaient chaque jour, un client recevrait une offre de réactivation le lundi et une offre de fidélité le mardi, et les chiffres d'un segment ne seraient plus comparables d'un jour à l'autre. D'où un réentraînement hebdomadaire, le même k, l'alignement des noms, et un seuil de 30 % de changements au-delà duquel on refuse le nouveau modèle.
+
+**Problème rencontré** : `PermissionError` à l'écriture de `standardisation_v2.joblib` ; `modeles/` avait été créé par root depuis Jupyter (`rwxr-xr-x`) alors qu'Airflow tourne avec l'utilisateur `airflow` (groupe root), comme pour `entrantes/` à l'étape 2. Corrigé par `docker compose exec -u root airflow chmod 775 /opt/airflow/modeles`.

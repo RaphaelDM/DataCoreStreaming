@@ -80,3 +80,32 @@ def test_versions_de_modele_suivante_et_active(tmp_path):
 
     assert cl.derniere_version(tmp_path) == "v3"
     assert cl.prochaine_version(tmp_path) == "v4"
+
+
+def test_aligner_noms_retrouve_les_segments_malgre_la_renumerotation():
+    anciens = np.array([0, 0, 0, 1, 1, 2, 2, 2])
+    nouveaux = np.array([2, 2, 2, 0, 0, 1, 1, 0])           # mêmes groupes, numéros mélangés, 1 client bouge
+    noms, part = cl.aligner_noms(anciens, nouveaux, {0: "endormis", 1: "fidèles", 2: "récents"},
+                                 {0: "a", 1: "b", 2: "c"})
+    assert noms == {2: "endormis", 0: "fidèles", 1: "récents"}
+    assert part == round(1 / 8, 4)
+
+
+def test_decider_publie_seulement_si_meilleur_et_stable():
+    base = {"silhouette_ancien": 0.25, "silhouette_nouveau": 0.26, "part_changement": 0.10}
+    assert cl.decider(base)[0]
+    assert not cl.decider({**base, "silhouette_nouveau": 0.24})[0]        # moins bon
+    assert not cl.decider({**base, "part_changement": 0.35})[0]           # trop instable
+    assert "35%" in cl.decider({**base, "part_changement": 0.35})[1]
+
+
+def test_comparer_un_modele_a_lui_meme():
+    df = indicateurs(300)
+    prep = cl.preparation()
+    km = cl.entrainer(prep.fit_transform(df[cl.VARIABLES]), 3)
+    noms = cl.nommer_segments(km.cluster_centers_)
+    c = cl.comparer_modeles(df, (prep, km), (prep, km), noms, noms)
+    assert c["part_changement"] == 0
+    assert c["silhouette_ancien"] == c["silhouette_nouveau"]
+    assert c["tailles_ancien"] == c["tailles_nouveau"]
+    assert not cl.decider(c)[0]                                            # pas meilleur : on garde

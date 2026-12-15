@@ -8,17 +8,22 @@ Toutes les 2 minutes :
 3. `compte_rendu` : fichiers traités et rejetés, lignes chargées, durée ; écrit dans les
    logs et dans la table public.journal_ingestion.
 
+Chaque fichier traité met à jour l'asset `postgres://postgres:5432/olist/silver/commandes` : c'est lui qui
+déclenche le DAG olist_indicateurs_segments (indicateurs, segments, étoile).
+
 Toute la logique est dans src/ingestion.py : le DAG ne fait que l'orchestrer.
 """
 from datetime import datetime, timezone
 from pathlib import Path
 
-from airflow.sdk import dag, get_current_context, task
+from airflow.sdk import Asset, dag, get_current_context, task
 
 import ingestion
 
 DONNEES = Path("/opt/airflow/donnees")
 CONNEXION = "olist_postgres"
+# Les commandes de silver : mises à jour ici, elles déclenchent olist_indicateurs_segments.
+COMMANDES = Asset("postgres://postgres:5432/olist/silver/commandes")
 
 
 @dag(
@@ -36,7 +41,9 @@ def olist_ingestion_commandes():
         print(f"{len(fichiers)} fichier(s) en attente")
         return [str(f) for f in fichiers]
 
-    @task(map_index_template="{{ chemin.split('/')[-1] }}")   # le nom du fichier dans l'interface
+    # outlets : quand la tâche réussit, Airflow note une mise à jour de l'asset COMMANDES
+    @task(map_index_template="{{ chemin.split('/')[-1] }}",   # le nom du fichier dans l'interface
+          outlets=[COMMANDES])
     def traiter_fichier(chemin):
         from airflow.providers.postgres.hooks.postgres import PostgresHook
         conn = PostgresHook(postgres_conn_id=CONNEXION).get_conn()

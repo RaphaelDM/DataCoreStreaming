@@ -1,0 +1,26 @@
+{
+  "version": "v2",
+  "date_entrainement": "2026-12-15T09:30:21.974124+00:00",
+  "k": 4,
+  "variables": [
+    "nb_commandes",
+    "montant_total",
+    "delai_livraison_moyen_jours",
+    "recence_jours",
+    "note_moyenne"
+  ],
+  "variables_log": [
+    "nb_commandes",
+    "montant_total",
+    "delai_livraison_moyen_jours"
+  ],
+  "noms": {
+    "0": "récents",
+    "1": "fidèles",
+    "2": "endormis",
+    "3": "insatisfaits"
+  },
+  "nb_clients": 94998,
+  "compare_a": "v1",
+  "silhouette": 0.2498
+}
